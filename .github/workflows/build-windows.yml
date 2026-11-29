@@ -1,0 +1,228 @@
+name: Build Windows
+
+# Builds unsigned-by-a-CA (self-signed) Windows installers of this fork,
+# using the sing-box core from the matching fork of sing-box, and publishes
+# them as the rolling "latest-build" release.
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "sing-box branch to build the core from (stable = 1.14.x, testing = 1.15 alpha)"
+        type: string
+        default: stable
+      architecture:
+        description: "Windows architecture"
+        type: choice
+        default: all
+        options:
+          - all
+          - x64
+          - arm64
+          - x86
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CORE_REPOSITORY: ${{ github.repository_owner }}/sing-box
+  CORE_REF: ${{ inputs.core_ref || 'stable' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.architecture }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.architecture != 'all') && format('["{0}"]', inputs.architecture) || '["x64","arm64","x86"]') }}
+    outputs:
+      core_commit: ${{ steps.core.outputs.commit }}
+    steps:
+      - name: Checkout desktop client
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          path: sing-box-for-desktop
+          submodules: recursive
+          fetch-depth: 1
+      - name: Checkout sing-box core
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          repository: ${{ env.CORE_REPOSITORY }}
+          ref: ${{ env.CORE_REF }}
+          path: sing-box
+          fetch-depth: 500
+      - name: Record core commit
+        id: core
+        shell: pwsh
+        run: |-
+          "commit=$(git -C sing-box rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - name: Tag core version
+        # The daemon takes its version from `git describe --tags`. Forks do
+        # not carry the release tags, so restore the nearest upstream tag.
+        shell: pwsh
+        run: |-
+          $tagByCommit = @{}
+          foreach ($line in (git ls-remote --tags https://github.com/SagerNet/sing-box)) {
+            $commit, $reference = $line -split "`t"
+            $name = $reference -replace '^refs/tags/', ''
+            if ($name.EndsWith('^{}')) {
+              $tagByCommit[$commit] = $name.Substring(0, $name.Length - 3)
+            } elseif (-not $tagByCommit.ContainsKey($commit)) {
+              $tagByCommit[$commit] = $name
+            }
+          }
+          $tag = $null
+          foreach ($commit in (git -C sing-box rev-list HEAD)) {
+            if ($tagByCommit.ContainsKey($commit)) {
+              $tag = $tagByCommit[$commit]
+              git -C sing-box tag -f $tag $commit
+              break
+            }
+          }
+          if ($null -eq $tag) {
+            $tag = "v" + (Get-Content sing-box-for-desktop/version.json -Raw | ConvertFrom-Json).version
+            git -C sing-box tag -f $tag HEAD
+          }
+          "Core version: $(git -C sing-box describe --tags)" | Out-Host
+      - name: Read Go version
+        id: go
+        shell: pwsh
+        run: |-
+          $version = (Get-Content sing-box-for-desktop/version.json -Raw | ConvertFrom-Json).go_version
+          "version=$($version -replace '^go', '')" >> $env:GITHUB_OUTPUT
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-windows-${{ hashFiles('sing-box/go.sum') }}
+          restore-keys: go-mod-windows-
+      - name: Cache Windows sharing module
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            sing-box-for-desktop/bin/windows-share-toolchain/cargo-target
+          key: windows-share-${{ matrix.architecture }}-${{ hashFiles('sing-box-for-desktop/native/windows-share/Cargo.lock', 'sing-box-for-desktop/native/windows-share/src/**') }}
+          restore-keys: windows-share-${{ matrix.architecture }}-
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: sing-box-for-desktop/package.json
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: sing-box-for-desktop/package.json
+          cache: pnpm
+          cache-dependency-path: |
+            sing-box-for-desktop/pnpm-lock.yaml
+            sing-box-for-desktop/dashboard/pnpm-lock.yaml
+      - name: Create a self-signed code signing certificate
+        # The daemon only accepts a client signed with the same certificate
+        # as itself, and accepts a self-signed one. The key is created for
+        # this job only and never stored, so nobody can sign a binary that an
+        # installed build would trust.
+        shell: pwsh
+        run: |-
+          $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+          "::add-mask::$password"
+          $certificate = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=${{ github.repository_owner }} sing-box self-build" `
+            -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
+            -KeyExportPolicy Exportable `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -NotAfter (Get-Date).AddYears(10)
+          $certificatePath = Join-Path $env:RUNNER_TEMP "self-signed.pfx"
+          Export-PfxCertificate -Cert $certificate -FilePath $certificatePath `
+            -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+          try {
+            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
+          } catch {
+            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -ErrorAction SilentlyContinue
+          }
+          @{
+            windows = @{
+              certificateFile = $certificatePath
+              certificatePassword = $password
+            }
+          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8NoBOM sing-box-for-desktop/signing.local.json
+          "Signing certificate thumbprint: $($certificate.Thumbprint)" | Out-Host
+      - name: Install dependencies
+        run: pnpm -C sing-box-for-desktop install
+      - name: Build
+        run: pnpm -C sing-box-for-desktop package:win -- ${{ matrix.architecture }}
+      - name: Remove signing key
+        if: always()
+        shell: pwsh
+        run: |-
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "self-signed.pfx"), sing-box-for-desktop/signing.local.json
+      - name: Prepare upload
+        shell: pwsh
+        run: |-
+          $installers = @(Get-ChildItem sing-box-for-desktop/release/SFW-*.exe -File)
+          if ($installers.Count -ne 1) {
+            throw "expected 1 Windows installer for ${{ matrix.architecture }}, found $($installers.Count)"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $installers.FullName dist
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.architecture }}
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Publish latest-build release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CORE_COMMIT: ${{ needs.build.outputs.core_commit }}
+        run: |-
+          set -euo pipefail
+          cd dist
+          sha256sum SFW-*.exe > SHA256SUMS.txt
+          {
+            echo "自动编译：本仓库 \`${GITHUB_SHA::7}\` + ${CORE_REPOSITORY} \`${CORE_REF}\` (\`${CORE_COMMIT::7}\`)。"
+            echo
+            echo "- 安装包使用每次编译临时生成的自签名证书签名，Windows 会提示“未知发布者”，点“更多信息”→“仍要运行”即可。"
+            echo "- 应用内的自动更新只接受同一证书签名的安装包，所以不会被官方版本覆盖；升级时请从这里下载新版手动安装。"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          gh release delete latest-build --cleanup-tag --yes 2>/dev/null || true
+          gh release create latest-build SFW-*.exe SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "Windows build $(date -u +%Y-%m-%d) (${GITHUB_SHA::7})" \
+            --notes-file notes.md \
+            --latest

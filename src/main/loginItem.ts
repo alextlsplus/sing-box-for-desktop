@@ -70,7 +70,17 @@ export function openAtLogin(): boolean {
   if (process.platform === "linux") {
     return linuxLoginItemEnabled();
   }
-  return getLoginItemSettings().openAtLogin;
+  const settings = getLoginItemSettings();
+  if (process.platform === "win32") {
+    // openAtLogin only checks the Run key. When the user turns the app off in
+    // Settings > Apps > Startup or Task Manager, Windows keeps the Run key and
+    // marks it disabled under StartupApproved, so the toggle would still read
+    // "on". executableWillLaunchAtLogin accounts for StartupApproved; turning
+    // the toggle back on re-enables it because setLoginItemSettings defaults to
+    // enabled: true.
+    return settings.openAtLogin && settings.executableWillLaunchAtLogin;
+  }
+  return settings.openAtLogin;
 }
 
 export function setOpenAtLogin(value: boolean) {

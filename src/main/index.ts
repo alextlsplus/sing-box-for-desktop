@@ -38,7 +38,7 @@ import { registerProfileEditorWindows } from "./profileEditorWindows";
 import { registerProfiles } from "./profiles";
 import { registerSetup } from "./repair";
 import { registerReports } from "./reports";
-import { resourcePath } from "./resources";
+import { windowIcon } from "./resources";
 import { registerServers } from "./servers";
 import {
   registerSettings,
@@ -146,7 +146,7 @@ function createWindow(): BrowserWindow {
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
     trafficLightPosition: process.platform === "darwin" ? { x: 18, y: 19 } : undefined,
     titleBarOverlay: titleBarOverlay(),
-    icon: process.platform === "linux" ? resourcePath("icons", "512x512.png") : undefined,
+    icon: windowIcon(),
     webPreferences: {
       preload: join(import.meta.dirname, "../preload/index.cjs"),
       contextIsolation: true,

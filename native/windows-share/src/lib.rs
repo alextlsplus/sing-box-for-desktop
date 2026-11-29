@@ -1,3 +1,7 @@
+mod access_control;
+mod registry;
+mod registry_data;
+
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem;

@@ -84,7 +84,10 @@ async function ensureWindowsShareModule() {
     path.join(moduleDirectory, "Cargo.lock"),
     path.join(moduleDirectory, "Cargo.toml"),
     path.join(moduleDirectory, "build.rs"),
+    path.join(moduleDirectory, "src", "access_control.rs"),
     path.join(moduleDirectory, "src", "lib.rs"),
+    path.join(moduleDirectory, "src", "registry.rs"),
+    path.join(moduleDirectory, "src", "registry_data.rs"),
   ];
   if (moduleIsCurrent(outputPath, sourcePaths)) {
     return;

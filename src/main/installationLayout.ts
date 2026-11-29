@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { windowsPowerShellPath } from "./windowsSystem";
+
 export interface WindowsInstallationLayout {
   applicationDataDirectory: string;
   daemonDataDirectory: string;
@@ -84,14 +86,7 @@ export function readWindowsInstallationLayout(
   if (process.platform !== "win32" || !app.isPackaged) {
     throw new Error("Windows installation layout is unavailable");
   }
-  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-  const powerShellPath = join(
-    systemRoot,
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
+  const powerShellPath = windowsPowerShellPath();
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "sing-box-installation-layout-"));
   const outputPath = join(temporaryDirectory, "layout.json");
   try {

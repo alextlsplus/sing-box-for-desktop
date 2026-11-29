@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { SETUP_CALL } from "../shared/ipc";
 import type { ProfilesResult } from "../shared/ipc";
 import { applicationPaths } from "./applicationPaths";
+import { windowsPowerShellPath } from "./windowsSystem";
 
 const EXIT_CODE_CANCELLED = 1223;
 const EXIT_CODE_LAUNCH_FAILED = 1224;
@@ -173,7 +174,7 @@ function runElevatedWindows(commandArguments: string[]): Promise<number> {
   ].join("\n");
   return new Promise((resolve, reject) => {
     execFile(
-      "powershell.exe",
+      windowsPowerShellPath(),
       ["-NoProfile", "-NonInteractive", "-Command", script],
       { timeout: 120000, windowsHide: true },
       (error) => {

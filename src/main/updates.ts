@@ -22,6 +22,7 @@ import { applicationCacheDirectory } from "./appCache";
 import { parseBooleanPreference, Preference } from "./database";
 import { desktopService } from "./daemon";
 import { userAgent } from "./userAgent";
+import { windowsPowerShellPath } from "./windowsSystem";
 
 const RELEASES_URL = "https://api.github.com/repos/SagerNet/sing-box/releases";
 const RELEASES_REQUEST_TIMEOUT_MILLISECONDS = 30_000;
@@ -365,7 +366,7 @@ function launchUpdateInstallerElevated(installerPath: string): Promise<boolean> 
   ].join("\n");
   return new Promise((resolve, reject) => {
     execFile(
-      "powershell.exe",
+      windowsPowerShellPath(),
       ["-NoProfile", "-NonInteractive", "-Command", script],
       { windowsHide: true },
       (error) => {

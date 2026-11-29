@@ -8,6 +8,8 @@ import {
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { windowsPowerShellPath } from "./windowsSystem";
+
 const windowsAccessControlScript = String.raw`
 $ErrorActionPreference = "Stop"
 $path = $env:sing_box_user_data_path
@@ -96,14 +98,7 @@ export function secureApplicationUserData(userDataPath: string): void {
     return;
   }
   const markerPath = join(userDataPath, ".access-control");
-  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-  const powerShellPath = join(
-    systemRoot,
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
+  const powerShellPath = windowsPowerShellPath();
   const result = spawnSync(
     powerShellPath,
     [

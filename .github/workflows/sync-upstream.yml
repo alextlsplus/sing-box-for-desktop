@@ -1,0 +1,106 @@
+name: Sync upstream (fork)
+
+# Keeps each branch in BRANCHES equal to "upstream branch + this fork's own
+# commits": fetches SagerNet/sing-box-for-desktop, rebases this fork's commits onto it and
+# pushes the result, which starts the build workflows.
+#
+# The branch upstream-<branch> records the upstream commit the fork's commits
+# currently sit on, so they are exactly upstream-<branch>..<branch> even when
+# upstream rewrites its history. If the fork's commits no longer apply, the
+# branch is left unchanged and this run fails.
+#
+# Needs a SYNC_TOKEN secret: a fine-grained token for this fork with Contents,
+# Workflows and Actions read/write access. GITHUB_TOKEN cannot push upstream
+# changes to workflow files, and its pushes would not start the builds.
+
+on:
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync with SagerNet/sing-box-for-desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check token
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |-
+          if [[ -z $SYNC_TOKEN ]]; then
+            echo "::error::Add a SYNC_TOKEN repository secret first (see the comment at the top of this workflow)."
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+      - name: Rebase this fork's commits onto upstream
+        id: sync
+        env:
+          UPSTREAM_URL: https://github.com/SagerNet/sing-box-for-desktop.git
+          BRANCHES: main
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+        run: |-
+          set -euo pipefail
+
+          git config user.name "$OWNER"
+          git config user.email "${OWNER_ID}+${OWNER}@users.noreply.github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "$UPSTREAM_URL"
+
+          failed=()
+          for branch in $BRANCHES; do
+            mirror="upstream-$branch"
+            git fetch --no-tags upstream "+refs/heads/$branch:refs/remotes/upstream/$branch"
+            new_base=$(git rev-parse "refs/remotes/upstream/$branch")
+            old_base=$(git rev-parse "refs/remotes/origin/$mirror")
+            fork_head=$(git rev-parse "refs/remotes/origin/$branch")
+            echo "### $branch" >> "$GITHUB_STEP_SUMMARY"
+            if [[ $new_base == "$old_base" ]]; then
+              echo "Already up to date with upstream \`${new_base::7}\`." >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            before=$(git log --no-merges --reverse --format='- %s' "$old_base..$fork_head")
+            git checkout -q -B "$branch" "$fork_head"
+            if ! git rebase --onto "$new_base" "$old_base" "$branch"; then
+              git rebase --abort || true
+              {
+                echo "**Conflict:** this fork's patches no longer apply to upstream \`${new_base::7}\`, so \`$branch\` was left unchanged. Patches:"
+                echo "$before"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$branch: the fork's patches conflict with upstream ${new_base::7}; the branch was left unchanged"
+              failed+=("$branch")
+              continue
+            fi
+            after=$(git log --no-merges --reverse --format='- %s' "$new_base..$branch")
+            git push --atomic \
+              --force-with-lease="refs/heads/$branch:$fork_head" \
+              --force-with-lease="refs/heads/$mirror:$old_base" \
+              origin "refs/heads/$branch:refs/heads/$branch" "$new_base:refs/heads/$mirror"
+            echo "updated_$branch=true" >> "$GITHUB_OUTPUT"
+            dropped=$(comm -23 <(sort <<< "$before") <(sort <<< "$after") || true)
+            {
+              echo "Upstream \`${old_base::7}\` → \`${new_base::7}\`. This fork's patches on top:"
+              echo "$after"
+              if [[ -n $dropped ]]; then
+                echo
+                echo "Dropped because upstream now contains the same change:"
+                echo "$dropped"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          if (( ${#failed[@]} )); then
+            exit 1
+          fi

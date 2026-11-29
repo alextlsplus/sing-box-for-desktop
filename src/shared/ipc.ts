@@ -338,6 +338,8 @@ export interface AppUpdateInfo {
   releaseNotes: string;
   isPrerelease: boolean;
   fileSize: number;
+  // Lowercase hex SHA-256 of the installer when GitHub publishes a digest.
+  sha256?: string;
 }
 
 export interface UpdatesState {

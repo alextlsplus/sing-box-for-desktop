@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
@@ -26,6 +27,9 @@ import { windowsPowerShellPath } from "./windowsSystem";
 
 const RELEASES_URL = "https://api.github.com/repos/SagerNet/sing-box/releases";
 const RELEASES_REQUEST_TIMEOUT_MILLISECONDS = 30_000;
+// Abort the installer download when no bytes arrive for this long, so a stalled
+// connection cannot leave the updater stuck in the "downloading" state.
+const DOWNLOAD_IDLE_TIMEOUT_MILLISECONDS = 60_000;
 const EXIT_CODE_CANCELLED = 1223;
 const EXIT_CODE_LAUNCH_FAILED = 1224;
 
@@ -146,7 +150,8 @@ function parseCachedUpdateInfo(cached: string): AppUpdateInfo | null {
     typeof candidate.downloadURL !== "string" ||
     typeof candidate.releaseNotes !== "string" ||
     typeof candidate.isPrerelease !== "boolean" ||
-    typeof candidate.fileSize !== "number"
+    typeof candidate.fileSize !== "number" ||
+    (candidate.sha256 !== undefined && parseSHA256(candidate.sha256) === undefined)
   ) {
     return null;
   }
@@ -157,6 +162,7 @@ function parseCachedUpdateInfo(cached: string): AppUpdateInfo | null {
     releaseNotes: candidate.releaseNotes,
     isPrerelease: candidate.isPrerelease,
     fileSize: candidate.fileSize,
+    sha256: parseSHA256(candidate.sha256),
   };
 }
 
@@ -183,6 +189,24 @@ interface GitHubAsset {
   name: string;
   browser_download_url: string;
   size: number;
+  // "sha256:<hex>", computed by GitHub for assets uploaded since June 2025.
+  digest?: string | null;
+}
+
+function parseSHA256(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const match = /^(?:sha256:)?([0-9a-f]{64})$/iu.exec(value.trim());
+  return match === null ? undefined : match[1].toLowerCase();
+}
+
+async function fileSHA256(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
 }
 
 interface GitHubRelease {
@@ -278,6 +302,7 @@ async function checkForUpdate(): Promise<AppUpdateInfo | null> {
         releaseNotes: release.body ?? "",
         isPrerelease: release.prerelease,
         fileSize: asset.size,
+        sha256: parseSHA256(asset.digest),
       };
     }
     setUpdateInfo(best);
@@ -306,7 +331,12 @@ async function downloadUpdate(info: AppUpdateInfo): Promise<string> {
   const destination = join(directory, fileName);
 
   const existing = await stat(destination).catch(() => null);
-  if (existing !== null && info.fileSize > 0 && existing.size === info.fileSize) {
+  if (
+    existing !== null &&
+    info.fileSize > 0 &&
+    existing.size === info.fileSize &&
+    (info.sha256 === undefined || (await fileSHA256(destination)) === info.sha256)
+  ) {
     reportDownloadProgress(1);
     return destination;
   }
@@ -319,31 +349,60 @@ async function downloadUpdate(info: AppUpdateInfo): Promise<string> {
   }
   await rm(destination, { force: true });
 
-  const response = await fetch(info.downloadURL, {
-    headers: { "User-Agent": userAgent() },
-  });
-  if (!response.ok || response.body === null) {
-    throw new Error(`download update: HTTP ${response.status}`);
-  }
-  const totalBytes = Number(response.headers.get("content-length") ?? "") || info.fileSize;
   const temporary = `${destination}.download`;
+  const controller = new AbortController();
+  let idleTimer: NodeJS.Timeout | undefined;
+  const armIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(
+      () => controller.abort(new Error("update download stalled")),
+      DOWNLOAD_IDLE_TIMEOUT_MILLISECONDS,
+    );
+  };
+  const hash = createHash("sha256");
   let written = 0;
-  await pipeline(
-    Readable.fromWeb(response.body as unknown as WebReadableStream),
-    async function* (source: AsyncIterable<Buffer>) {
-      for await (const chunk of source) {
-        written += chunk.length;
-        if (totalBytes > 0) {
-          reportDownloadProgress(Math.min(written / totalBytes, 1));
+  armIdleTimer();
+  try {
+    const response = await fetch(info.downloadURL, {
+      headers: { "User-Agent": userAgent() },
+      signal: controller.signal,
+    });
+    if (!response.ok || response.body === null) {
+      throw new Error(`download update: HTTP ${response.status}`);
+    }
+    const totalBytes = Number(response.headers.get("content-length") ?? "") || info.fileSize;
+    await pipeline(
+      Readable.fromWeb(response.body as unknown as WebReadableStream),
+      async function* (source: AsyncIterable<Buffer>) {
+        for await (const chunk of source) {
+          armIdleTimer();
+          written += chunk.length;
+          hash.update(chunk);
+          if (totalBytes > 0) {
+            reportDownloadProgress(Math.min(written / totalBytes, 1));
+          }
+          yield chunk;
         }
-        yield chunk;
-      }
-    },
-    createWriteStream(temporary),
-  );
+      },
+      createWriteStream(temporary),
+      { signal: controller.signal },
+    );
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+      throw controller.signal.reason;
+    }
+    throw error;
+  } finally {
+    clearTimeout(idleTimer);
+  }
   if (info.fileSize > 0 && written !== info.fileSize) {
     await rm(temporary, { force: true });
     throw new Error(`downloaded update is truncated: ${written} of ${info.fileSize} bytes`);
+  }
+  if (info.sha256 !== undefined && hash.digest("hex") !== info.sha256) {
+    await rm(temporary, { force: true });
+    throw new Error("downloaded update does not match the SHA-256 digest published by GitHub");
   }
   await rename(temporary, destination);
   reportDownloadProgress(1);

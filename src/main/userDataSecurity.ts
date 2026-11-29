@@ -8,6 +8,7 @@ import {
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { reportWindowsNativeFallback, windowsNativeModule } from "./windowsNative";
 import { windowsPowerShellPath } from "./windowsSystem";
 
 const windowsAccessControlScript = String.raw`
@@ -98,6 +99,20 @@ export function secureApplicationUserData(userDataPath: string): void {
     return;
   }
   const markerPath = join(userDataPath, ".access-control");
+  const secureExistingData = !existsSync(markerPath);
+  try {
+    windowsNativeModule().secureUserDataDirectory(userDataPath, secureExistingData);
+  } catch (error) {
+    reportWindowsNativeFallback("secure the user data directory", error);
+    secureWindowsUserDataWithPowerShell(userDataPath, secureExistingData);
+  }
+  writeFileSync(markerPath, "");
+}
+
+function secureWindowsUserDataWithPowerShell(
+  userDataPath: string,
+  secureExistingData: boolean,
+): void {
   const powerShellPath = windowsPowerShellPath();
   const result = spawnSync(
     powerShellPath,
@@ -113,7 +128,7 @@ export function secureApplicationUserData(userDataPath: string): void {
       env: {
         ...process.env,
         sing_box_user_data_path: userDataPath,
-        sing_box_secure_existing_data: existsSync(markerPath) ? "0" : "1",
+        sing_box_secure_existing_data: secureExistingData ? "1" : "0",
       },
     },
   );
@@ -126,5 +141,4 @@ export function secureApplicationUserData(userDataPath: string): void {
         "failed to secure the sing-box user data directory",
     );
   }
-  writeFileSync(markerPath, "");
 }

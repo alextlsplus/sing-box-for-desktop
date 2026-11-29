@@ -1,16 +1,9 @@
-import { BrowserWindow, app } from "electron";
-import { existsSync } from "node:fs";
+import type { BrowserWindow } from "electron";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-interface WindowsShareModule {
-  shareFile(windowHandle: bigint, path: string, title: string): Promise<void>;
-}
-
-const loadModule = createRequire(import.meta.url);
-let loadedModule: WindowsShareModule | null = null;
+import { windowsNativeModule } from "./windowsNative";
 
 function nativeWindowHandle(window: BrowserWindow): bigint {
   const handle = window.getNativeWindowHandle();
@@ -21,31 +14,6 @@ function nativeWindowHandle(window: BrowserWindow): bigint {
     return BigInt(handle.readUInt32LE());
   }
   throw new Error(`unsupported native window handle size: ${handle.byteLength}`);
-}
-
-function windowsShareModule(): WindowsShareModule {
-  if (loadedModule !== null) {
-    return loadedModule;
-  }
-  const modulePath = windowsShareModulePath();
-  if (!existsSync(modulePath)) {
-    throw new Error(`Windows sharing module does not exist: ${modulePath}`);
-  }
-  loadedModule = loadModule(modulePath) as WindowsShareModule;
-  return loadedModule;
-}
-
-function windowsShareModulePath(): string {
-  return app.isPackaged
-    ? join(process.resourcesPath, "native", "windows_share.node")
-    : join(
-        app.getAppPath(),
-        "native",
-        "windows-share",
-        "build",
-        "Release",
-        "windows_share.node",
-      );
 }
 
 export function safeFileName(fileName: string): string {
@@ -85,7 +53,7 @@ export async function shareFilePath(window: BrowserWindow, path: string, title: 
   if (process.platform !== "win32") {
     throw new Error("sharing files is only supported on Windows");
   }
-  await windowsShareModule().shareFile(nativeWindowHandle(window), path, title);
+  await windowsNativeModule().shareFile(nativeWindowHandle(window), path, title);
 }
 
 export async function shareFile(window: BrowserWindow, fileName: string, data: Uint8Array) {
